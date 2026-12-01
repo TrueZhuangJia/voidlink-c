@@ -1,3 +1,4 @@
+#include "Clipboard.h"
 #include "Limelight-internal.h"
 
 static SOCKET inputSock = INVALID_SOCKET;
@@ -27,6 +28,8 @@ static uint8_t currentTouchpadButtonState;
 #define CLAMP(val, min, max) (((val) < (min)) ? (min) : (((val) > (max)) ? (max) : (val)))
 
 #define MAX_INPUT_PACKET_SIZE 128
+// Client-internal queue marker, never transmitted as an input packet.
+#define CLIPBOARD_QUEUE_MAGIC 0x7ffffffe
 #define INPUT_STREAM_TIMEOUT_SEC 10
 
 #define MAX_QUEUED_INPUT_PACKETS 150
@@ -359,6 +362,18 @@ static void inputSendThreadProc(void* context) {
         err = LbqWaitForQueueElement(&packetQueue, (void**)&holder);
         if (err != LBQ_SUCCESS) {
             return;
+        }
+
+        if (holder->packet.header.magic == LE32(CLIPBOARD_QUEUE_MAGIC)) {
+            int result = sendClipboardPacketOnControlStream(
+                (const unsigned char*)holder->packet.unicode.text,
+                (int)PAYLOAD_SIZE(holder) - (int)sizeof(uint32_t));
+            freePacketHolder(holder);
+            if (result < 0) {
+                ListenerCallbacks.connectionTerminated(result);
+                return;
+            }
+            continue;
         }
 
         // If it's a multi-controller packet, latch it by clearing currentQueuedControllerPacket.
@@ -1889,4 +1904,20 @@ int LiSendControllerBatteryEvent(uint8_t controllerNumber, uint8_t batteryState,
     }
 
     return err;
+}
+
+int LiSendClipboardData(const unsigned char* data, int length) {
+    if (!initialized || !IS_SUNSHINE() || !encryptedControlStream ||
+        !(SunshineFeatureFlags & (LI_FF_CLIPBOARD_TEXT | LI_FF_CLIPBOARD_IMAGE))) return -2;
+    if (!LiIsValidClipboardFrame(data, length)) return -3;
+    PPACKET_HOLDER holder = allocatePacketHolder(length);
+    if (!holder) return -1;
+    holder->packet.unicode.header.size = BE32(sizeof(uint32_t) + length);
+    holder->packet.unicode.header.magic = LE32(CLIPBOARD_QUEUE_MAGIC);
+    holder->channelId = CTRL_CHANNEL_GENERIC;
+    holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
+    memcpy(holder->packet.unicode.text, data, length);
+    int result = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (result != LBQ_SUCCESS) freePacketHolder(holder);
+    return result == LBQ_SUCCESS ? 0 : -1;
 }

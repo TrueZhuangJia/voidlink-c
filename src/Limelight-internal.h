@@ -188,3 +188,5 @@ int initializeMicrophoneStream(void);
 void destroyMicrophoneStream(void);
 int sendMicrophoneOpusData(const unsigned char* opusData, int opusLength);
 bool isMicrophoneEncryptionEnabled(void);
+
+int sendClipboardPacketOnControlStream(const unsigned char* data, int length);

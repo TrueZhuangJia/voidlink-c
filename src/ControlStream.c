@@ -1,3 +1,4 @@
+#include "Clipboard.h"
 #include "Limelight-internal.h"
 #include "Ds5HapticsStream.h"
 #include "Ds5HapticsIrStream.h"
@@ -293,7 +294,7 @@ static const short packetTypesGen7Enc[] = {
     0x5505, // Microphone config (Sunshine protocol extension) (index 17)
     0x5506, // Dynamic parameter change (Sunshine protocol extension) (index 18)
     0x5507, // Resolution change (Sunshine protocol extension) (index 19)
-    -1,     // Clipboard sync (Sunshine protocol extension) (index 20) (unused)
+    0x5508, // Foundation Sunshine clipboard sync (index 20)
     -1,     // Local cursor mode/update (Sunshine protocol extension) (index 21) (unused)
     0x550A, // Authored DualSense haptics PCM (Sunshine protocol extension) (index 22)
     0x550B, // Device-independent DualSense haptics IR v2 (Sunshine protocol extension) (index 23)
@@ -934,7 +935,7 @@ static bool isPacketSentWaitingForAck(ENetPacket* packet) {
     return false;
 }
 
-static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
+static bool sendMessageEnet(short ptype, unsigned short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
     ENetPacket* enetPacket;
     int err;
 
@@ -948,12 +949,16 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
     if (encryptedControlStream) {
         PNVCTL_ENCRYPTED_PACKET_HEADER encPacket;
         PNVCTL_ENET_PACKET_HEADER_V2 packet;
-        char tempBuffer[256];
+        char stackBuffer[256];
+        size_t plaintextSize = sizeof(*packet) + paylen;
+        char* tempBuffer = plaintextSize <= sizeof(stackBuffer) ? stackBuffer : malloc(plaintextSize);
+        if (!tempBuffer) return false;
 
         enetPacket = enet_packet_create(NULL,
                                         sizeof(*encPacket) + AES_GCM_TAG_LENGTH + sizeof(*packet) + paylen,
                                         flags);
         if (enetPacket == NULL) {
+            if (tempBuffer != stackBuffer) free(tempBuffer);
             return false;
         }
 
@@ -967,14 +972,16 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
         encPacket->seq = currentEnetSequenceNumber++;
 
         // Construct the plaintext data for encryption
-        LC_ASSERT(sizeof(*packet) + paylen < sizeof(tempBuffer));
+        LC_ASSERT(plaintextSize <= UINT16_MAX);
         packet = (PNVCTL_ENET_PACKET_HEADER_V2)tempBuffer;
         packet->type = ptype;
         packet->payloadLength = paylen;
         memcpy(&packet[1], payload, paylen);
 
         // Encrypt the data into the final packet (and byteswap for BE machines)
-        if (!encryptControlMessage(encPacket, packet)) {
+        bool encrypted = encryptControlMessage(encPacket, packet);
+        if (tempBuffer != stackBuffer) free(tempBuffer);
+        if (!encrypted) {
             Limelog("Failed to encrypt control stream message\n");
             enet_packet_destroy(enetPacket);
             PltUnlockMutex(&enetMutex);
@@ -1063,7 +1070,7 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
     return true;
 }
 
-static bool sendMessageTcp(short ptype, short paylen, const void* payload) {
+static bool sendMessageTcp(short ptype, unsigned short paylen, const void* payload) {
     PNVCTL_TCP_PACKET_HEADER packet;
     SOCK_RET err;
 
@@ -1088,7 +1095,7 @@ static bool sendMessageTcp(short ptype, short paylen, const void* payload) {
     return true;
 }
 
-static bool sendMessageAndForget(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
+static bool sendMessageAndForget(short ptype, unsigned short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
     bool ret;
 
     // Unlike regular sockets, ENet sockets aren't safe to invoke from multiple
@@ -1103,7 +1110,7 @@ static bool sendMessageAndForget(short ptype, short paylen, const void* payload,
     return ret;
 }
 
-static bool sendMessageAndDiscardReply(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
+static bool sendMessageAndDiscardReply(short ptype, unsigned short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
     if (AppVersionQuad[0] >= 5) {
         if (!sendMessageEnet(ptype, paylen, payload, channelId, flags, moreData)) {
             return false;
@@ -1627,6 +1634,15 @@ static void controlReceiveThreadFunc(void* context) {
             if (needsAsyncCallback(ctlHdr->type)) {
                 queueAsyncCallback(ctlHdr, packetLength);
             }
+            else if (ctlHdr->type == packetTypes[IDX_CLIPBOARD]) {
+                int length = packetLength - (int)sizeof(*ctlHdr);
+                const unsigned char* data = (const unsigned char*)(ctlHdr + 1);
+                if (IS_SUNSHINE() && encryptedControlStream &&
+                    (SunshineFeatureFlags & (LI_FF_CLIPBOARD_TEXT | LI_FF_CLIPBOARD_IMAGE)) &&
+                    ListenerCallbacks.clipboardData && LiIsValidClipboardFrame(data, length)) {
+                    ListenerCallbacks.clipboardData(data, length);
+                }
+            }
             else if (ctlHdr->type == packetTypes[IDX_DS5_HAPTICS_PCM]) {
                 if (ListenerCallbacks.ds5HapticsPcm != NULL &&
                         packetLength > (int)sizeof(*ctlHdr)) {
@@ -2054,6 +2070,13 @@ int sendInputPacketOnControlStream(unsigned char* data, int length, uint8_t chan
     }
 
     return 0;
+}
+
+// Runs on the input sender thread, which is joined before control teardown.
+int sendClipboardPacketOnControlStream(const unsigned char* data, int length) {
+    if (!LiIsValidClipboardFrame(data, length)) return -3;
+    return sendMessageAndForget(packetTypes[IDX_CLIPBOARD], (unsigned short)length,
+                                data, CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
 }
 
 // Called by the input stream to flush queued packets before a batching wait

@@ -576,6 +576,9 @@ typedef struct _LI_DS5_HAPTICS_IR_FRAME_V2 {
 } LI_DS5_HAPTICS_IR_FRAME_V2, *PLI_DS5_HAPTICS_IR_FRAME_V2;
 typedef void(*ConnListenerDs5HapticsIrV2)(const LI_DS5_HAPTICS_IR_FRAME_V2* frame);
 
+// Borrowed bytes on the control receive thread; copy before returning. Never block here.
+typedef void(*ConnListenerClipboardData)(const unsigned char* data, int length);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -593,6 +596,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerResolutionChanged resolutionChanged;
     ConnListenerDs5HapticsPcm ds5HapticsPcm;
     ConnListenerDs5HapticsIrV2 ds5HapticsIrV2;
+    ConnListenerClipboardData clipboardData;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1190,6 +1194,8 @@ bool isMicrophoneEncryptionEnabled(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_CLIPBOARD_TEXT          0x04 // Foundation Sunshine clipboard agent available
+#define LI_FF_CLIPBOARD_IMAGE         0x08
 #define LI_FF_TOUCHPAD_EVENTS         0x10 // LiSendTouchpadEvent() supported
 #define LI_FF_TOUCHPAD_FRAME_EVENTS   0x20 // LiSendTouchpadFrameEvent() supported
 #define LI_FF_DS5_HAPTICS_PCM         0x80 // Host can stream authored DualSense stereo PCM
@@ -1211,6 +1217,12 @@ extern bool appDidEnterBackgroundWithoutPip;
 
 int LiGetNegotiatedDynamicHdrFormat(void);
 int LiGetNegotiatedDynamicHdrFallback(void);
+
+// Queue a Foundation Sunshine v1 clipboard frame (10-byte header plus payload).
+// Call only during an active connection, serialized with LiStopConnection().
+// Returns 0 on success, -2 when unavailable, -3 for malformed/oversized frames.
+#define LI_MAX_CLIPBOARD_FRAME_SIZE 65500
+int LiSendClipboardData(const unsigned char* data, int length);
 
 #ifdef __cplusplus
 }

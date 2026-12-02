@@ -1255,7 +1255,27 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                 memcpy(AudioPingPayload.payload, pingPayload, sizeof(AudioPingPayload.payload));
             }
 
-            notifyAudioPortNegotiationComplete();
+            // AudioPingThreadProc snapshots AudioPortNumber when started here,
+            // before PLAY. Map this channel now, not at handshake completion.
+            if (StreamConfig.mapRemotePort != NULL) {
+                unsigned short originalPort = AudioPortNumber;
+                AudioPortNumber = StreamConfig.mapRemotePort(StreamConfig.portMappingContext, originalPort, 0);
+                if (AudioPortNumber == 0) {
+                    Limelog("Could not map negotiated audio UDP port %u\n", originalPort);
+                    ret = -1;
+                    freeMessage(&response);
+                    goto Exit;
+                }
+                Limelog("Mapped audio UDP port %u to loopback %u before ping\n", originalPort, AudioPortNumber);
+                ret = notifyAudioPortNegotiationComplete();
+                if (ret != 0) {
+                    freeMessage(&response);
+                    goto Exit;
+                }
+            } else {
+                // Preserve the existing physical/USB path exactly.
+                notifyAudioPortNegotiationComplete();
+            }
 
             sessionId = getOptionContent(response.options, "Session");
             if (sessionId == NULL) {
@@ -1565,7 +1585,24 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             freeMessage(&response);
         }
     }
-    
+    // Preserve negotiated ports on the server; route client sockets through the
+    // app's loopback forwarders. No SDP/RTSP payload rewriting is needed.
+    if (StreamConfig.mapRemotePort != NULL) {
+        // VideoPortNumber must remain the server port until SDP ANNOUNCE
+        // has been sent. Audio was mapped before its early ping thread.
+        unsigned short* ports[] = { &VideoPortNumber, &ControlPortNumber, &MicPortNumber };
+        for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
+            if (*ports[i] == 0) continue;
+            unsigned short mapped = StreamConfig.mapRemotePort(StreamConfig.portMappingContext, *ports[i], 0);
+            if (mapped == 0) {
+                Limelog("Could not map negotiated UDP port %u\n", *ports[i]);
+                ret = -1;
+                goto Exit;
+            }
+            Limelog("Mapped UDP port %u to loopback %u\n", *ports[i], mapped);
+            *ports[i] = mapped;
+        }
+    }
     ret = 0;
 
 Exit:

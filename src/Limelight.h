@@ -117,6 +117,11 @@ typedef struct _STREAM_CONFIGURATION {
 
     // Specifies whether to enable control-only mode (only control stream, no video/audio)
     bool controlOnly;
+
+    // Optional app-owned mapping of RTSP-negotiated UDP destinations.
+    // Called on the connection worker. Return 0 to fail the handshake.
+    unsigned short (*mapRemotePort)(void* context, unsigned short remotePort, int isTcp);
+    void* portMappingContext;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 // Use this function to zero the stream configuration when allocated on the stack or heap
